@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -508,13 +509,14 @@ func (c *Cache) newRequest(method, url string, body func() io.Reader) *request {
 
 func (c *Cache) doWithRetries(ctx context.Context, r *request) (*http.Response, error) {
 	var lastErr error
-	max := time.Now().Add(c.opt.Timeout)
+	var serverErr error
+	deadline := time.Now().Add(c.opt.Timeout)
 	for {
-		if err1 := c.opt.BackoffPool.Wait(ctx, time.Until(max)); err1 != nil {
-			if lastErr != nil {
-				return nil, errors.Wrapf(lastErr, "%v", err1)
-			}
-			return nil, err1
+		if lastErr != nil && time.Until(deadline) <= 0 {
+			return nil, errors.Wrap(lastErr, "maximum timeout reached")
+		}
+		if err1 := c.opt.BackoffPool.Wait(ctx, time.Until(deadline)); err1 != nil {
+			return nil, retryWaitError(ctx, err1, lastErr)
 		}
 		req, err := r.httpReq()
 		if err != nil {
@@ -522,60 +524,66 @@ func (c *Cache) doWithRetries(ctx context.Context, r *request) (*http.Response, 
 		}
 		req = req.WithContext(ctx)
 
-		var resp *http.Response
-		resp, err = c.opt.Client.Do(req)
+		resp, err := c.opt.Client.Do(req)
 		if err != nil {
 			return nil, errors.WithStack(err)
 		}
-		if err := checkResponse(resp); err != nil {
-			var he HTTPError
-			if errors.As(err, &he) {
-				if he.StatusCode == http.StatusTooManyRequests {
-					resp.Body.Close()
-					if retryAfter, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
-						if err1 := sleepWithTimeout(ctx, retryAfter, time.Until(max)); err1 != nil {
-							return nil, errors.Wrapf(err, "%v", err1)
-						}
-					} else {
-						c.opt.BackoffPool.Delay()
-					}
-					lastErr = err
-					continue
-				}
-			}
-			resp.Body.Close()
+		err = checkResponse(resp)
+		if err == nil {
 			c.opt.BackoffPool.Reset()
+			return resp, nil
+		}
+		resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			serverErr = err
+		case http.StatusTooManyRequests:
+			// Rate limited; retry below.
+		default:
+			c.opt.BackoffPool.Reset()
+			// Retrying a reservation after a server error can conflict with our own
+			// earlier attempt. We have no upload handle and can't identify the owner.
+			if serverErr != nil && errors.Is(err, os.ErrExist) {
+				return nil, errors.Wrapf(serverErr, "retry returned %v", err)
+			}
 			return nil, err
 		}
-		c.opt.BackoffPool.Reset()
-		return resp, nil
+		c.opt.BackoffPool.Delay()
+		delay := retryAfterDelay(resp.Header.Get("Retry-After"))
+		if err1 := sleepWithTimeout(ctx, delay, time.Until(deadline)); err1 != nil {
+			return nil, retryWaitError(ctx, err1, err)
+		}
+		lastErr = err
 	}
 }
 
-func parseRetryAfter(header string) (time.Duration, bool) {
+func retryWaitError(ctx context.Context, waitErr, lastErr error) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if lastErr == nil {
+		return waitErr
+	}
+	return errors.Wrapf(lastErr, "%v", waitErr)
+}
+
+func retryAfterDelay(header string) time.Duration {
 	header = strings.TrimSpace(header)
 	if header == "" {
-		return 0, false
+		return 0
 	}
-
-	secs, err := strconv.Atoi(header)
-	if err == nil {
-		if secs < 0 {
-			return 0, true
+	if strings.TrimLeft(header, "0123456789") == "" {
+		seconds, err := strconv.ParseInt(header, 10, 64)
+		if err != nil || seconds > math.MaxInt64/int64(time.Second) {
+			return time.Duration(math.MaxInt64)
 		}
-		return time.Duration(secs) * time.Second, true
+		return time.Duration(seconds) * time.Second
 	}
-
-	tm, err := http.ParseTime(header)
+	date, err := http.ParseTime(header)
 	if err != nil {
-		return 0, false
+		return 0
 	}
-
-	delay := time.Until(tm)
-	if delay < 0 {
-		delay = 0
-	}
-	return delay, true
+	return max(time.Until(date), 0)
 }
 
 func sleepWithTimeout(ctx context.Context, delay, timeout time.Duration) error {
@@ -771,7 +779,10 @@ func checkResponse(resp *http.Response) error {
 	}
 	dt, err := io.ReadAll(utfbom.SkipOnly(io.LimitReader(resp.Body, 32*1024)))
 	if err != nil {
-		return errors.WithStack(err)
+		return HTTPError{
+			StatusCode: resp.StatusCode,
+			Err:        errors.Wrapf(err, "unexpected status %d", resp.StatusCode),
+		}
 	}
 	var gae GithubAPIError
 	if err1 := json.Unmarshal(dt, &gae); err1 != nil {
