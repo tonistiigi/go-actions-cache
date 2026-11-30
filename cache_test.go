@@ -3,12 +3,14 @@ package actionscache
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -346,7 +348,7 @@ func TestMutableCrash(t *testing.T) {
 
 	// reserve key but don't do anything, as if crashed
 	idx := 1
-	_, _, err = c.reserve(ctx, fmt.Sprintf("%s#%d", key, idx))
+	_, err = c.backend().reserve(ctx, fmt.Sprintf("%s#%d", key, idx))
 	require.NoError(t, err)
 
 	count := 0
@@ -418,7 +420,7 @@ func TestV2WriteErrorMessage(t *testing.T) {
 			response: `{"ok":false,"message":"You have reached your configured budget, your cache is now read only to prevent additional charges."}`,
 			want:     "failed to reserve cache: You have reached your configured budget, your cache is now read only to prevent additional charges.",
 			write: func(cache *Cache) error {
-				_, err := cache.reserveV2(t.Context(), "key")
+				_, err := (cacheV2{cache}).reserve(t.Context(), "key")
 				return err
 			},
 		},
@@ -428,7 +430,7 @@ func TestV2WriteErrorMessage(t *testing.T) {
 			response: `{"ok":false}`,
 			want:     "failed to reserve cache",
 			write: func(cache *Cache) error {
-				_, err := cache.reserveV2(t.Context(), "key")
+				_, err := (cacheV2{cache}).reserve(t.Context(), "key")
 				return err
 			},
 		},
@@ -438,7 +440,7 @@ func TestV2WriteErrorMessage(t *testing.T) {
 			response: `{"ok":false,"message":"cache is read only"}`,
 			want:     "failed to commit cache: cache is read only",
 			write: func(cache *Cache) error {
-				return cache.commitV2(t.Context(), "key", 1)
+				return (cacheV2{cache}).commit(t.Context(), "key", 1)
 			},
 		},
 		{
@@ -447,7 +449,7 @@ func TestV2WriteErrorMessage(t *testing.T) {
 			response: `{"ok":false}`,
 			want:     "failed to commit cache",
 			write: func(cache *Cache) error {
-				return cache.commitV2(t.Context(), "key", 1)
+				return (cacheV2{cache}).commit(t.Context(), "key", 1)
 			},
 		},
 	} {
@@ -465,6 +467,82 @@ func TestV2WriteErrorMessage(t *testing.T) {
 				opt:   optsWithDefaults(Opt{Client: server.Client()}),
 			}
 			require.EqualError(t, test.write(cache), test.want)
+		})
+	}
+}
+
+func TestSaveMutableBackends(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v2   bool
+	}{
+		{
+			name: "v1",
+		},
+		{
+			name: "v2",
+			v2:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			var rejectUpload atomic.Bool
+			rejectUpload.Store(true)
+			upload := func(w http.ResponseWriter, r *http.Request) {
+				if rejectUpload.Load() {
+					http.Error(w, "upload rejected", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("x-ms-request-id", "test-request")
+				w.WriteHeader(http.StatusCreated)
+			}
+			if tc.v2 {
+				const service = "/twirp/github.actions.results.api.v1.CacheService/"
+				mux.HandleFunc("POST "+service+"GetCacheEntryDownloadURL", func(w http.ResponseWriter, r *http.Request) {
+					fmt.Fprint(w, `{"ok":false}`)
+				})
+				mux.HandleFunc("POST "+service+"CreateCacheEntry", func(w http.ResponseWriter, r *http.Request) {
+					fmt.Fprintf(w, `{"ok":true,"signed_upload_url":%q}`, server.URL+"/blob")
+				})
+				mux.HandleFunc("PUT /blob", upload)
+				mux.HandleFunc("POST "+service+"FinalizeCacheEntryUpload", func(w http.ResponseWriter, r *http.Request) {
+					var payload struct {
+						Key  string
+						Size int64 `json:"size_bytes"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Key != "key#1" || payload.Size != 5 {
+						http.Error(w, "invalid commit", http.StatusBadRequest)
+						return
+					}
+					fmt.Fprint(w, `{"ok":true}`)
+				})
+			} else {
+				mux.HandleFunc("GET /_apis/artifactcache/cache", func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusNoContent)
+				})
+				mux.HandleFunc("POST /_apis/artifactcache/caches", func(w http.ResponseWriter, r *http.Request) {
+					fmt.Fprint(w, `{"cacheID":42}`)
+				})
+				mux.HandleFunc("PATCH /_apis/artifactcache/caches/42", upload)
+				mux.HandleFunc("POST /_apis/artifactcache/caches/42", func(w http.ResponseWriter, r *http.Request) {
+					var payload CommitCacheReq
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Size != 5 {
+						http.Error(w, "invalid commit", http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				})
+			}
+			cache := &Cache{URL: server.URL, IsV2: tc.v2, Token: &jwt.Token{}, opt: optsWithDefaults(Opt{})}
+			update := func(old *Entry) (Blob, error) {
+				require.Nil(t, old)
+				return NewBlob([]byte("value")), nil
+			}
+			require.ErrorContains(t, cache.SaveMutable(t.Context(), "key", 0, update), "upload rejected")
+			rejectUpload.Store(false)
+			require.NoError(t, cache.SaveMutable(t.Context(), "key", 0, update))
 		})
 	}
 }

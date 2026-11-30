@@ -16,24 +16,28 @@ import (
 	"github.com/pkg/errors"
 )
 
-func (c *Cache) reserveV2(ctx context.Context, key string) (string, error) {
+type cacheV2 struct {
+	*Cache
+}
+
+func (c cacheV2) reserve(ctx context.Context, key string) (reservation, error) {
 	dt, err := json.Marshal(ReserveCacheReq{Key: key, Version: version(key)})
 	if err != nil {
-		return "", errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
-	req := c.newRequestV2(c.urlV2("CreateCacheEntry"), func() io.Reader {
+	req := c.newRequest(c.url("CreateCacheEntry"), func() io.Reader {
 		return bytes.NewReader(dt)
 	})
 	Log("save cache req %s body=%s", req.url, dt)
 	resp, err := c.doWithRetries(ctx, req)
 	if err != nil {
-		return "", errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
 	defer resp.Body.Close()
 
 	dt, err = io.ReadAll(io.LimitReader(resp.Body, 32*1024))
 	if err != nil {
-		return "", errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
 	Log("save cache resp %s body=%s", req.url, dt)
 	var cr struct {
@@ -42,16 +46,16 @@ func (c *Cache) reserveV2(ctx context.Context, key string) (string, error) {
 		Message         string `json:"message"`
 	}
 	if err := json.Unmarshal(dt, &cr); err != nil {
-		return "", errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
 
 	if !cr.OK {
 		if cr.Message != "" {
-			return "", errors.Errorf("failed to reserve cache: %s", cr.Message)
+			return nil, errors.Errorf("failed to reserve cache: %s", cr.Message)
 		}
-		return "", errors.New("failed to reserve cache")
+		return nil, errors.New("failed to reserve cache")
 	}
-	return cr.SignedUploadURL, nil
+	return v2Reservation{c, key, cr.SignedUploadURL}, nil
 }
 
 var azureOptions = &blockblob.ClientOptions{
@@ -64,7 +68,7 @@ var azureOptions = &blockblob.ClientOptions{
 	},
 }
 
-func (c *Cache) uploadV2(ctx context.Context, url string, b Blob) error {
+func (c cacheV2) upload(ctx context.Context, url string, b Blob) error {
 	client, err := blockblob.NewClientWithNoCredential(url, azureOptions)
 	if err != nil {
 		return errors.WithStack(err)
@@ -112,7 +116,7 @@ func (ce *Entry) downloadV2(ctx context.Context) ReaderAtCloser {
 	})
 }
 
-func (c *Cache) commitV2(ctx context.Context, key string, size int64) error {
+func (c cacheV2) commit(ctx context.Context, key string, size int64) error {
 	var payload = struct {
 		Key       string `json:"key"`
 		SizeBytes int64  `json:"size_bytes"`
@@ -128,7 +132,7 @@ func (c *Cache) commitV2(ctx context.Context, key string, size int64) error {
 		return errors.WithStack(err)
 	}
 
-	req := c.newRequestV2(c.urlV2("FinalizeCacheEntryUpload"), func() io.Reader {
+	req := c.newRequest(c.url("FinalizeCacheEntryUpload"), func() io.Reader {
 		return bytes.NewReader(dt)
 	})
 
@@ -164,7 +168,7 @@ func (c *Cache) commitV2(ctx context.Context, key string, size int64) error {
 	return nil
 }
 
-func (c *Cache) loadV2(ctx context.Context, keys ...string) (*Entry, error) {
+func (c cacheV2) load(ctx context.Context, keys ...string) (*Entry, error) {
 	var payload = struct {
 		Key         string   `json:"key"`
 		RestoreKeys []string `json:"restore_keys"`
@@ -179,7 +183,7 @@ func (c *Cache) loadV2(ctx context.Context, keys ...string) (*Entry, error) {
 		return nil, errors.WithStack(err)
 	}
 
-	req := c.newRequestV2(c.urlV2("GetCacheEntryDownloadURL"), func() io.Reader {
+	req := c.newRequest(c.url("GetCacheEntryDownloadURL"), func() io.Reader {
 		return bytes.NewReader(dt)
 	})
 
@@ -214,7 +218,7 @@ func (c *Cache) loadV2(ctx context.Context, keys ...string) (*Entry, error) {
 	ce.IsAzureBlob = true
 	ce.client = c.opt.Client
 	ce.reload = func(ctx context.Context) error {
-		v, err := c.loadV2(ctx, keys...)
+		v, err := c.load(ctx, keys...)
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -229,7 +233,7 @@ func (c *Cache) loadV2(ctx context.Context, keys ...string) (*Entry, error) {
 	return &ce, nil
 }
 
-func (c *Cache) newRequestV2(url string, body func() io.Reader) *request {
+func (c cacheV2) newRequest(url string, body func() io.Reader) *request {
 	return &request{
 		method: "POST",
 		url:    url,
@@ -242,6 +246,19 @@ func (c *Cache) newRequestV2(url string, body func() io.Reader) *request {
 	}
 }
 
-func (c *Cache) urlV2(p string) string {
+func (c cacheV2) url(p string) string {
 	return strings.TrimRight(c.URL, "/") + "/twirp/github.actions.results.api.v1.CacheService/" + p
+}
+
+type v2Reservation struct {
+	cache     cacheV2
+	key       string
+	uploadURL string
+}
+
+func (r v2Reservation) save(ctx context.Context, b Blob) error {
+	if err := r.cache.upload(ctx, r.uploadURL, b); err != nil {
+		return err
+	}
+	return r.cache.commit(ctx, r.key, b.Size())
 }

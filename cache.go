@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -23,8 +22,6 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-var UploadConcurrency = 4
-var UploadChunkSize = 32 * 1024 * 1024
 var noValidateToken bool
 
 const defaultUserAgent = "go-actions-cache/1.0"
@@ -236,172 +233,32 @@ func (c *Cache) Scopes() []Scope {
 	return c.scopes
 }
 
+type backend interface {
+	load(context.Context, ...string) (*Entry, error)
+	reserve(context.Context, string) (reservation, error)
+}
+
+type reservation interface {
+	save(context.Context, Blob) error
+}
+
+func (c *Cache) backend() backend {
+	if c.IsV2 {
+		return cacheV2{c}
+	}
+	return cacheV1{c}
+}
+
 func (c *Cache) Load(ctx context.Context, keys ...string) (*Entry, error) {
-	if c.IsV2 {
-		return c.loadV2(ctx, keys...)
-	}
-	return c.loadV1(ctx, keys...)
-}
-
-func (c *Cache) loadV1(ctx context.Context, keys ...string) (*Entry, error) {
-	u, err := url.Parse(c.url("cache"))
-	if err != nil {
-		return nil, err
-	}
-	q := u.Query()
-	q.Set("keys", strings.Join(keys, ","))
-	q.Set("version", version(keys[0]))
-	u.RawQuery = q.Encode()
-
-	req := c.newRequest("GET", u.String(), nil)
-	Log("load cache %s", u.String())
-	resp, err := c.doWithRetries(ctx, req)
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	var ce Entry
-	dt, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
-	if err != nil {
-		return nil, errors.WithStack(err)
-	}
-	if len(dt) == 0 {
-		return nil, nil
-	}
-	if err := json.Unmarshal(dt, &ce); err != nil {
-		return nil, errors.WithStack(err)
-	}
-	ce.client = c.opt.Client
-	if ce.Key == "" {
-		return nil, nil
-	}
-	return &ce, nil
-}
-
-func (c *Cache) reserve(ctx context.Context, key string) (string, string, error) {
-	if c.IsV2 {
-		url, err := c.reserveV2(ctx, key)
-		if err != nil {
-			return "", "", err
-		}
-		return key, url, nil
-	}
-	cid, err := c.reserveV1(ctx, key)
-	if err != nil {
-		return "", "", err
-	}
-	sid := strconv.Itoa(cid)
-	return sid, sid, nil
-}
-
-func (c *Cache) reserveV1(ctx context.Context, key string) (int, error) {
-	dt, err := json.Marshal(ReserveCacheReq{Key: key, Version: version(key)})
-	if err != nil {
-		return 0, errors.WithStack(err)
-	}
-	req := c.newRequest("POST", c.url("caches"), func() io.Reader {
-		return bytes.NewReader(dt)
-	})
-
-	req.headers["Content-Type"] = "application/json"
-	Log("save cache req %s body=%s", req.url, dt)
-	resp, err := c.doWithRetries(ctx, req)
-	if err != nil {
-		return 0, errors.WithStack(err)
-	}
-
-	dt, err = io.ReadAll(io.LimitReader(resp.Body, 32*1024))
-	if err != nil {
-		return 0, errors.WithStack(err)
-	}
-	var cr ReserveCacheResp
-	if err := json.Unmarshal(dt, &cr); err != nil {
-		return 0, errors.Wrapf(err, "failed to unmarshal %s", dt)
-	}
-	if cr.CacheID == 0 {
-		return 0, errors.Errorf("invalid response %s", dt)
-	}
-	Log("save cache resp: %s", dt)
-	return cr.CacheID, nil
-}
-
-func (c *Cache) commit(ctx context.Context, id string, size int64) error {
-	if c.IsV2 {
-		return c.commitV2(ctx, id, size)
-	}
-	return c.commitV1(ctx, id, size)
-}
-
-func (c *Cache) commitV1(ctx context.Context, id string, size int64) error {
-	dt, err := json.Marshal(CommitCacheReq{Size: size})
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	req := c.newRequest("POST", c.url(fmt.Sprintf("caches/%s", id)), func() io.Reader {
-		return bytes.NewReader(dt)
-	})
-	req.headers["Content-Type"] = "application/json"
-	Log("commit cache %s, size %d", req.url, size)
-	resp, err := c.doWithRetries(ctx, req)
-	if err != nil {
-		return errors.Wrapf(err, "error committing cache %s", id)
-	}
-	dt, err = io.ReadAll(io.LimitReader(resp.Body, 32*1024))
-	if err != nil {
-		return err
-	}
-	if len(dt) != 0 {
-		Log("commit response: %s", dt)
-	}
-	return resp.Body.Close()
-}
-
-func (c *Cache) upload(ctx context.Context, url string, b Blob) error {
-	if c.IsV2 {
-		return c.uploadV2(ctx, url, b)
-	}
-	return c.uploadV1(ctx, url, b)
-}
-
-func (c *Cache) uploadV1(ctx context.Context, id string, b Blob) error {
-	var mu sync.Mutex
-	eg, ctx := errgroup.WithContext(ctx)
-	offset := int64(0)
-	for i := 0; i < UploadConcurrency; i++ {
-		eg.Go(func() error {
-			for {
-				mu.Lock()
-				start := offset
-				if start >= b.Size() {
-					mu.Unlock()
-					return nil
-				}
-				end := start + int64(UploadChunkSize)
-				if end > b.Size() {
-					end = b.Size()
-				}
-				offset = end
-				mu.Unlock()
-
-				if err := c.uploadChunk(ctx, id, b, start, end-start); err != nil {
-					return err
-				}
-			}
-		})
-	}
-	return eg.Wait()
+	return c.backend().load(ctx, keys...)
 }
 
 func (c *Cache) Save(ctx context.Context, key string, b Blob) error {
-	id, url, err := c.reserve(ctx, key)
+	r, err := c.backend().reserve(ctx, key)
 	if err != nil {
 		return err
 	}
-
-	if err := c.upload(ctx, url, b); err != nil {
-		return err
-	}
-
-	return c.commit(ctx, id, b.Size())
+	return r.save(ctx, b)
 }
 
 // SaveMutable stores a blob over a possibly existing key. Previous value is passed to callback
@@ -409,10 +266,11 @@ func (c *Cache) Save(ctx context.Context, key string, b Blob) error {
 // same time window. In case of a crash a key may remain locked, preventing previous changes. Timeout
 // can be set to force changes in this case without guaranteeing that previous value was up to date.
 func (c *Cache) SaveMutable(ctx context.Context, key string, forceTimeout time.Duration, f func(old *Entry) (Blob, error)) error {
+	backend := c.backend()
 	var blocked time.Duration
 loop0:
 	for {
-		ce, err := c.Load(ctx, key+"#")
+		ce, err := backend.load(ctx, key+"#")
 		if err != nil {
 			return err
 		}
@@ -423,7 +281,7 @@ loop0:
 		defer b.Close()
 		if ce != nil {
 			// check if index changed while loading
-			ce2, err := c.Load(ctx, key+"#")
+			ce2, err := backend.load(ctx, key+"#")
 			if err != nil {
 				return err
 			}
@@ -442,11 +300,10 @@ loop0:
 				return errors.Wrapf(err, "failed to parse %s index", key)
 			}
 		}
-		var cacheID string
-		var url string
+		var r reservation
 		for {
 			idx++
-			cacheID, url, err = c.reserve(ctx, fmt.Sprintf("%s#%d", key, idx))
+			r, err = backend.reserve(ctx, fmt.Sprintf("%s#%d", key, idx))
 			if err != nil {
 				if errors.Is(err, os.ErrExist) {
 					if blocked <= forceTimeout {
@@ -464,45 +321,7 @@ loop0:
 			}
 			break
 		}
-		if err := c.upload(ctx, url, b); err != nil {
-			return nil
-		}
-		return c.commit(ctx, cacheID, b.Size())
-	}
-}
-
-func (c *Cache) uploadChunk(ctx context.Context, id string, ra io.ReaderAt, off, n int64) error {
-	req := c.newRequest("PATCH", c.url(fmt.Sprintf("caches/%s", id)), func() io.Reader {
-		return io.NewSectionReader(ra, off, n)
-	})
-	req.headers["Content-Type"] = "application/octet-stream"
-	req.headers["Content-Range"] = fmt.Sprintf("bytes %d-%d/*", off, off+n-1)
-
-	Log("upload cache chunk %s, range %d-%d", req.url, off, off+n-1)
-	resp, err := c.doWithRetries(ctx, req)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	dt, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
-	if err != nil {
-		return errors.WithStack(err)
-	}
-	if len(dt) != 0 {
-		Log("upload chunk resp: %s", dt)
-	}
-	return resp.Body.Close()
-}
-
-func (c *Cache) newRequest(method, url string, body func() io.Reader) *request {
-	return &request{
-		method: method,
-		url:    url,
-		body:   body,
-		headers: map[string]string{
-			"Authorization": "Bearer " + c.Token.Raw,
-			"Accept":        "application/json;api-version=6.0-preview.1",
-			"User-Agent":    c.opt.UserAgent,
-		},
+		return r.save(ctx, b)
 	}
 }
 
@@ -598,10 +417,6 @@ func sleepWithTimeout(ctx context.Context, delay, timeout time.Duration) error {
 	}
 }
 
-func (c *Cache) url(p string) string {
-	return strings.TrimRight(c.URL, "/") + "/_apis/artifactcache/" + p
-}
-
 func (c *Cache) AllKeys(ctx context.Context, api *RestAPI, prefix string) (map[string]struct{}, error) {
 	m := map[string]struct{}{}
 	var mu sync.Mutex
@@ -632,14 +447,6 @@ type ReserveCacheReq struct {
 	Version string `json:"version"`
 }
 
-type ReserveCacheResp struct {
-	CacheID int `json:"cacheID"`
-}
-
-type CommitCacheReq struct {
-	Size int64 `json:"size"`
-}
-
 type Entry struct {
 	Key         string `json:"cacheKey"`
 	Scope       string `json:"scope"`
@@ -663,39 +470,7 @@ func (ce *Entry) Download(ctx context.Context) ReaderAtCloser {
 	if ce.IsAzureBlob {
 		return ce.downloadV2(ctx)
 	}
-	return toReaderAtCloser(func(offset int64) (io.ReadCloser, error) {
-		req, err := http.NewRequest("GET", ce.URL, nil)
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		req = req.WithContext(ctx)
-		if offset != 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-		}
-		client := ce.client
-		if client == nil {
-			client = http.DefaultClient
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, errors.WithStack(err)
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			defer resp.Body.Close()
-			if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-				return nil, errors.Errorf("invalid status response %v for %s, range: %v", resp.Status, ce.URL, req.Header.Get("Range"))
-			}
-			return nil, errors.Errorf("invalid status response %v for %s", resp.Status, ce.URL)
-		}
-		if offset != 0 {
-			cr := resp.Header.Get("content-range")
-			if !strings.HasPrefix(cr, fmt.Sprintf("bytes %d-", offset)) {
-				resp.Body.Close()
-				return nil, errors.Errorf("unhandled content range in response: %v", cr)
-			}
-		}
-		return resp.Body, nil
-	})
+	return ce.downloadV1(ctx)
 }
 
 type request struct {
