@@ -395,20 +395,19 @@ func TestMutableRace(t *testing.T) {
 	// v2 API is not immediately consistent
 	time.Sleep(2 * time.Second)
 
-	count := 0
+	first := true
 	err = c.SaveMutable(ctx, key, 10*time.Second, func(ce *Entry) (Blob, error) {
 		require.NotNil(t, ce)
 		buf := &bytes.Buffer{}
 		err := ce.WriteTo(ctx, buf)
 		require.NoError(t, err)
-		expIdx := 1
-		if count == 0 {
-			require.Equal(t, fmt.Sprintf("%s#%d", key, expIdx), ce.Key)
+		if first {
+			require.Equal(t, key+"#1", ce.Key)
+			first = false
 			addAnother()
-		} else {
-			require.NotEqual(t, fmt.Sprintf("%s#%d", key, expIdx), ce.Key)
 		}
-		count++
+		// A retry can still see #1 until the competing write becomes visible.
+		// The final value below checks that both updates were preserved.
 		return NewBlob(append(buf.Bytes(), []byte("789")...)), nil
 	})
 	require.NoError(t, err)
