@@ -1,66 +1,78 @@
-# Github Actions Cache service API
+# GitHub Actions cache service API
 
-User docs: https://docs.github.com/en/actions/guides/caching-dependencies-to-speed-up-workflows
+GitHub.com retired the v1 cache service on April 15, 2025 and uses v2.
+GitHub's Actions toolkit still selects v1 on GitHub Enterprise Server.
+This Go client supports both protocols.
+[GitHub's shutdown announcement](https://github.blog/changelog/2025-03-20-notification-of-upcoming-breaking-changes-in-github-actions/)
 
-API captured from: https://github.com/actions/toolkit/tree/main/packages/cache
+## Service selection and authentication
 
-## Authentication
+`TryEnv` reads the runner environment. When `ACTIONS_CACHE_SERVICE_V2` parses
+as true, it selects v2 and reads `ACTIONS_RESULTS_URL`. Otherwise it selects
+v1 and reads `ACTIONS_CACHE_URL`. This selection also applies on GitHub
+Enterprise Server. This library also accepts
+`ACTIONS_CACHE_API_FORCE_VERSION=v1` or `v2` to override that choice in tests.
+Callers that construct a client with `New` supply the URL and version directly.
+[Toolkit service selection](https://github.com/actions/toolkit/blob/main/packages/cache/src/internal/config.ts)
 
-Actions have access to two special environment variables `ACTIONS_CACHE_URL` and `ACTIONS_RUNTIME_TOKEN`. Inline step scripts in workflows do not see these variables. [`crazy-max/ghaction-github-runtime@v1`](https://github.com/crazy-max/ghaction-github-runtime) action can be used as a workaround if needed to expose them.
+The runner supplies `ACTIONS_RUNTIME_TOKEN` to actions. Cache service requests
+send it in the `Authorization: Bearer <token>` header. The token grants access
+to specific repository scopes. Blob downloads and v2 uploads use the signed
+URLs returned by the service. Treat those URLs as credentials.
+Inline shell steps may need an action to expose the runner environment.
+[GitHub runtime environment action](https://github.com/crazy-max/ghaction-github-runtime)
 
-The base URL for cache API is `$ACTIONS_CACHE_URL/_apis/artifactcache/`.
+Both protocols use a cache key and a cache version. The `version` field is a
+namespace for compatible cache contents, independent of the service version.
+This client sends one fixed cache version for lookup and save. A save reserves
+a new entry, uploads its contents, then finalizes it. Reserving the same key
+and version again in the same scope fails because cache entries are immutable.
+[GitHub Actions caching documentation](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)
 
-`ACTIONS_RUNTIME_TOKEN` is a JWT token valid for 6h. Token is associated with repository scopes that can be readwrite or readonly. Eg. a PR has write access to its own scope but readonly access to the target branch scope.
+## v1 artifact cache service
 
-All requests need to be authenticated with `Authorization: Bearer $ACTIONS_RUNTIME_TOKEN` .
+All paths below are relative to `$ACTIONS_CACHE_URL/_apis/artifactcache/`.
+The client sends `Accept: application/json;api-version=6.0-preview.1`.
+[Toolkit v1 HTTP client](https://github.com/actions/toolkit/blob/main/packages/cache/src/internal/cacheHttpClient.ts)
 
-## Query cache
+### Restore
 
-### `GET /cache`
+`GET cache` takes a comma-separated list of `keys` in lookup order and a
+`version`. Keys may match by prefix. A hit returns the full `cacheKey`, its
+`scope`, and an `archiveLocation` URL for downloading the bytes. An empty
+response means a miss.
 
-#### Query parameters:
+### Save
 
-- `keys` - comma-separated list of keys to query. Keys can be queried by prefix and do not need to match exactly. The newest record matching a prefix is returned.
-- `version` - unique value that provides namespacing. The same value needs to be used on saving cache. The actual value does not seem to be significant.
+1. `POST caches` with a JSON object containing `key` and `version`. The
+   response supplies the numeric `cacheId` for the remaining requests.
+2. `PATCH caches/{cacheId}` for each chunk. Send the raw bytes as
+   `application/octet-stream` with `Content-Range: bytes <start>-<end>/*`.
+   Both offsets are inclusive.
+3. `POST caches/{cacheId}` with `{"size": N}`, where `N` is the total number
+   of uploaded bytes. This commits the entry.
 
+## v2 results service
 
-#### Response
+The client sends JSON by HTTP POST to methods under
+`$ACTIONS_RESULTS_URL/twirp/github.actions.results.api.v1.CacheService/`.
+The `v1` in that path is part of the Twirp service name used by cache v2.
+The field names below are the JSON names used by this Go client.
+[Toolkit cache client](https://github.com/actions/toolkit/blob/main/packages/cache/src/cache.ts)
 
-On success returns JSON object with following properties:
+### Restore
 
-- `cacheKey` - full cache key used on saving (not prefix that was used in request)
-- `scope` - which scope cache object belongs to
-- `archiveLocation` - URL to download blob. This URL is already authenticated and does not need extra authentication with the token.
+`GetCacheEntryDownloadURL` takes `key`, `restore_keys`, and `version`.
+The Go client uses the first lookup key as `key` and sends the full ordered
+list as `restore_keys` for prefix matching. On a hit, `matched_key` identifies
+the entry and `signed_download_url` authorizes the blob download. The client
+treats a successful HTTP response with `ok: false` as a miss.
 
-## Save cache
+### Save
 
-### `POST /caches`
-
-Reserves a cache key and returns ID (incrementing number) that can be used for uploading cache. Once a key has been reserved, there is no way to save any other data to the same key. Subsequent requests with the same key/version will receive "already exists" error. There does not seem to be a way to discard partial save on error as well that may be problematic with crashes.
-
-#### Request JSON object:
-
-- `key` - Key to reserve. A prefix of this is used on query.
-- `version` - Namespace that needs to match version on cache query.
-
-#### Response JSON object:
-
-- `cacheID` - Numeric unique ID used in next requests.
-
-
-### `PATCH /caches/[cacheID]`
-
-Uploads a chunk of data to the specified cache record. `Content-Range` headers are used to specify what range of data is being uploaded.
-
-Request body is `application/octet-stream` raw data. Successful response is empty.
-
-### `POST /caches/[cacheID]`
-
-Finalizes the cache record after all data has been uploaded with `PATCH` requests. After calling this method, data becomes available for loading. 
-
-#### Request JSON object:
-
-- `size` - Total size of the object. Needs to match with the data that was uploaded.
-
-Successful respone is empty.
-
+1. Call `CreateCacheEntry` with `key` and `version`. A successful response
+   contains `ok: true` and a `signed_upload_url`.
+2. Upload the bytes to that URL using the Azure Blob Storage client.
+3. Call `FinalizeCacheEntryUpload` with the reserved `key`, the same
+   `version`, and the total byte count in `size_bytes`. Check `ok` to
+   confirm the entry was committed.
