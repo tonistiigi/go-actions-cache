@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,99 @@ func TestCheckResponsePlainText(t *testing.T) {
 	var he HTTPError
 	require.ErrorAs(t, err, &he)
 	require.Equal(t, http.StatusServiceUnavailable, he.StatusCode)
+}
+
+func TestDownloadV2MissingBlob(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		code         string
+		evicted      bool
+		differentKey bool
+		stillMissing bool
+		wantReloads  int
+		wantErr      string
+	}{
+		{
+			name:        "fresh URL",
+			code:        "BlobNotFound",
+			wantReloads: 1,
+		},
+		{
+			name:         "fresh URL still missing",
+			code:         "BlobNotFound",
+			stillMissing: true,
+			wantReloads:  1,
+			wantErr:      "BlobNotFound",
+		},
+		{
+			name:        "entry evicted",
+			code:        "BlobNotFound",
+			evicted:     true,
+			wantReloads: 1,
+			wantErr:     "cache entry no longer exists",
+		},
+		{
+			name:         "different prefix match",
+			code:         "BlobNotFound",
+			differentKey: true,
+			wantReloads:  1,
+			wantErr:      "cache entry no longer exists",
+		},
+		{
+			name:    "unrelated 404",
+			code:    "ContainerNotFound",
+			wantErr: "ContainerNotFound",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("x-ms-range") != "bytes=3-" {
+					t.Errorf("unexpected range %q", r.Header.Get("x-ms-range"))
+				}
+				if r.URL.Path == "/old" || tc.stillMissing {
+					w.Header().Set("x-ms-error-code", tc.code)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(http.StatusPartialContent)
+				io.WriteString(w, "barbaz")
+			}))
+			defer srv.Close()
+
+			var lookups atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				key, path := "prefix-a", "/old"
+				if lookups.Add(1) > 1 {
+					if tc.evicted {
+						io.WriteString(w, `{"ok":false}`)
+						return
+					}
+					if tc.differentKey {
+						key = "prefix-b"
+					}
+					path = "/new"
+				}
+				fmt.Fprintf(w, `{"ok":true,"matched_key":%q,"signed_download_url":%q}`, key, srv.URL+path)
+			}))
+			defer api.Close()
+
+			cache := &Cache{URL: api.URL, Token: &jwt.Token{}, opt: optsWithDefaults(Opt{Client: api.Client()})}
+			entry, err := cache.loadV2(t.Context(), "prefix-")
+			require.NoError(t, err)
+			require.NotNil(t, entry)
+			reader := entry.Download(t.Context())
+			defer reader.Close()
+			buf := make([]byte, 3)
+			n, err := reader.ReadAt(buf, 3)
+			require.Equal(t, tc.wantReloads+1, int(lookups.Load()))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "bar", string(buf[:n]))
+		})
+	}
 }
 
 func TestTokenScopes(t *testing.T) {

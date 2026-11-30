@@ -12,6 +12,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/pkg/errors"
 )
@@ -91,18 +92,18 @@ func (ce *Entry) downloadV2(ctx context.Context) ReaderAtCloser {
 				Range: blob.HTTPRange{Offset: offset},
 			})
 			if err != nil {
-				if !retried {
-					// the URL might have expired, so we try to load it again
-					retried = true
-					var respErr *azcore.ResponseError
-					if errors.As(err, &respErr) {
-						if respErr.StatusCode == http.StatusForbidden || respErr.StatusCode == http.StatusUnauthorized {
-							Log("reload download URL because error %v", err)
-							if err := ce.reload(ctx); err != nil {
-								return nil, errors.WithStack(err)
-							}
-							continue // retry with the new URL
+				var respErr *azcore.ResponseError
+				if !retried && ce.reload != nil && errors.As(err, &respErr) {
+					// The signed URL may have expired or may point to a blob that no longer exists.
+					// Ask GitHub for a fresh URL for the same cache entry before giving up.
+					missingBlob := respErr.StatusCode == http.StatusNotFound && respErr.ErrorCode == string(bloberror.BlobNotFound)
+					if respErr.StatusCode == http.StatusForbidden || respErr.StatusCode == http.StatusUnauthorized || missingBlob {
+						Log("reload download URL because error %v", err)
+						if err := ce.reload(ctx); err != nil {
+							return nil, errors.WithStack(err)
 						}
+						retried = true
+						continue
 					}
 				}
 				return nil, errors.WithStack(err)
@@ -218,11 +219,10 @@ func (c *Cache) loadV2(ctx context.Context, keys ...string) (*Entry, error) {
 		if err != nil {
 			return errors.WithStack(err)
 		}
-		if v == nil {
+		if v == nil || v.Key != ce.Key {
 			return errors.New("cache entry no longer exists")
 		}
 		ce.URL = v.URL
-		ce.Key = v.Key
 		return nil
 	}
 
