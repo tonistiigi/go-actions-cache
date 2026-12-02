@@ -438,6 +438,52 @@ func TestParseRetryAfter(t *testing.T) {
 	})
 }
 
+func TestV2TwirpError(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		status   int
+		response string
+		want     string
+		exist    bool
+	}{
+		{
+			name:     "with msg",
+			status:   http.StatusConflict,
+			response: `{"code":"already_exists","msg":"cache entry for key already exists"}`,
+			want:     "cache entry for key already exists",
+			exist:    true,
+		},
+		{
+			name:     "without msg",
+			status:   http.StatusBadRequest,
+			response: `{"code":"invalid_argument"}`,
+			want:     "invalid_argument",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				require.Equal(t, "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry", request.URL.Path)
+				writer.WriteHeader(test.status)
+				_, err := writer.Write([]byte(test.response))
+				require.NoError(t, err)
+			}))
+			defer server.Close()
+
+			cache := &Cache{
+				URL:   server.URL,
+				Token: &jwt.Token{},
+				opt:   optsWithDefaults(Opt{Client: server.Client(), BackoffPool: &BackoffPool{}}),
+			}
+			_, err := cache.reserveV2(t.Context(), "key")
+			require.EqualError(t, err, test.want)
+			require.Equal(t, test.exist, errors.Is(err, os.ErrExist))
+			var he HTTPError
+			require.ErrorAs(t, err, &he)
+			require.Equal(t, test.status, he.StatusCode)
+		})
+	}
+}
+
 func TestV2WriteErrorMessage(t *testing.T) {
 	for _, test := range []struct {
 		name     string
