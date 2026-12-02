@@ -465,7 +465,7 @@ loop0:
 			break
 		}
 		if err := c.upload(ctx, url, b); err != nil {
-			return nil
+			return err
 		}
 		return c.commit(ctx, cacheID, b.Size())
 	}
