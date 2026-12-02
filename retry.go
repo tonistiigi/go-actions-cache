@@ -2,6 +2,7 @@ package actionscache
 
 import (
 	"context"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -60,26 +61,10 @@ func (b *BackoffPool) reset() {
 	}
 }
 
-func (b *BackoffPool) trigger(t *time.Timer) {
-	b.mu.Lock()
-	if b.timer != t {
-		// this timer is not the current one
-		b.mu.Unlock()
-		return
-	}
-
-	b.reset()
-	b.backoff = b.backoff * 2
-	if b.backoff > maxBackoff {
-		b.backoff = maxBackoff
-	}
-	b.mu.Unlock()
-}
-
 func (b *BackoffPool) Delay() {
 	b.mu.Lock()
 	if b.timer != nil {
-		minTime := time.Now().Add(minBackoff)
+		minTime := time.Now().Add(minBackoff / 2)
 		if b.target.Before(minTime) {
 			b.target = minTime
 			b.timer.Stop()
@@ -93,7 +78,9 @@ func (b *BackoffPool) Delay() {
 		b.backoff = minBackoff
 	}
 
-	b.target = time.Now().Add(b.backoff)
+	// Jitter the wait without changing the exponential backoff budget.
+	delay := b.backoff/2 + rand.N(b.backoff/2)
+	b.target = time.Now().Add(delay)
 	b.setupTimer()
 
 	b.mu.Unlock()
@@ -102,7 +89,13 @@ func (b *BackoffPool) Delay() {
 func (b *BackoffPool) setupTimer() {
 	var t *time.Timer
 	b.timer = time.AfterFunc(time.Until(b.target), func() {
-		b.trigger(t)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.timer != t {
+			return
+		}
+		b.reset()
+		b.backoff = min(2*b.backoff, maxBackoff)
 	})
 	t = b.timer
 }
