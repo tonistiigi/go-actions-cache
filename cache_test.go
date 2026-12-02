@@ -370,6 +370,40 @@ func TestMutableCrash(t *testing.T) {
 	require.Equal(t, fmt.Sprintf("%s#%d", key, expIdx), ce.Key)
 }
 
+func TestMutableUploadError(t *testing.T) {
+	var committed bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /_apis/artifactcache/cache":
+			w.WriteHeader(http.StatusNoContent)
+		case "POST /_apis/artifactcache/caches":
+			_, err := w.Write([]byte(`{"cacheId":1}`))
+			require.NoError(t, err)
+		case "PATCH /_apis/artifactcache/caches/1":
+			w.WriteHeader(http.StatusBadRequest)
+			_, err := w.Write([]byte(`{"message":"upload rejected"}`))
+			require.NoError(t, err)
+		case "POST /_apis/artifactcache/caches/1":
+			committed = true
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	c := &Cache{
+		URL:   server.URL,
+		Token: &jwt.Token{},
+		opt:   optsWithDefaults(Opt{Client: server.Client(), BackoffPool: &BackoffPool{}}),
+	}
+	err := c.SaveMutable(t.Context(), "key", 0, func(*Entry) (Blob, error) {
+		return NewBlob([]byte("data")), nil
+	})
+	require.ErrorContains(t, err, "upload rejected")
+	require.False(t, committed)
+}
+
 func TestParseRetryAfter(t *testing.T) {
 	t.Run("seconds", func(t *testing.T) {
 		delay, ok := parseRetryAfter("5")
