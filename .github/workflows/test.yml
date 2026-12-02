@@ -26,8 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         go:
+          - "1.27"
           - "1.26"
-          - "1.25"
         api:
           - "v2"
     steps:
@@ -40,5 +40,6 @@ jobs:
         with:
           targets: test
         env:
+          GO_VERSION: ${{ matrix.go }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTIONS_CACHE_API_FORCE_VERSION: ${{ matrix.api }}
